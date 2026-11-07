@@ -353,6 +353,7 @@ function problemNote(m: resolve.Mod): { text: string; severe: boolean } {
     if (first?.kind === 'missing') return {text: `requires ${first.cause}`, severe: true};
     if (first?.kind === 'duplicate') return {text: `duplicate of ${modName(first.cause)}`, severe: true};
     if (first?.kind === 'game') return {text: `made for Minecraft ${first.cause}`, severe: true};
+    if (first?.kind === 'version') return {text: `needs another ${modName(first.cause)} version`, severe: true};
     const severe = caused.filter(p => p.severe).length;
     if (severe) return {text: `breaks ${severe} ${plural(severe, 'mod', 'mods')}`, severe: true};
     if (caused.length) return {text: `may break ${caused.length} ${plural(caused.length, 'mod', 'mods')}`, severe: false};
@@ -379,6 +380,7 @@ function problemsHTML(m: resolve.Mod): string {
             if (p.kind === 'jvmdg') return [p.cause ? `Needs ${listed(p.details)}, which ${p.cause} does not have.` : 'Needs the JvmDowngrader runtime, which no mod in the modpack provides.', true, ''];
             if (p.kind === 'duplicate') return [`The same mod (${p.details[0]}) as ${modName(p.cause)}. Forge will not start with both.`, true, ''];
             if (p.kind === 'game') return [`Made for Minecraft ${p.cause}, not ${p.details[0]}.`, true, ''];
+            if (p.kind === 'version') return [`Requires ${p.details[0]}. Forge will not start.`, true, ''];
             return [`Requires ${p.cause}, which is not in the modpack.`, true, offerHTML(p.cause)];
         }),
         ...caused.map((p): [string, boolean, string] => [`${modName(p.jar)} uses ${listed(p.details)}, which this version does not have.`, p.severe, '']),

@@ -19,15 +19,16 @@ type ref struct {
 }
 
 type class struct {
-	Name    string
-	Super   string
-	Ifaces  []string
-	Members []string
-	Classes []string
-	Refs    []ref
-	ModIDs  []string
-	Mod     string
-	Deps    []string
+	Name     string
+	Super    string
+	Ifaces   []string
+	Members  []string
+	Classes  []string
+	Refs     []ref
+	ModIDs   []string
+	Mod      string
+	Deps     []string
+	Versions map[string]string
 }
 
 var errBadClass = errors.New("not a class file")
@@ -172,7 +173,7 @@ func parseClass(data []byte) (*class, error) {
 		l := r.u4()
 		end := r.pos + l
 		if name == "RuntimeVisibleAnnotations" && end <= len(r.b) {
-			c.ModIDs, c.Mod, c.Deps = modAnnotation(&reader{b: r.b[r.pos:end]}, utf)
+			c.ModIDs, c.Mod, c.Deps, c.Versions = modAnnotation(&reader{b: r.b[r.pos:end]}, utf)
 		}
 		r.pos = end
 		if r.pos > len(r.b) {
@@ -196,9 +197,10 @@ func skipAttributes(r *reader) {
 	}
 }
 
-func modAnnotation(r *reader, utf func(int) string) (ids []string, mod string, deps []string) {
+func modAnnotation(r *reader, utf func(int) string) (ids []string, mod string, deps []string, versions map[string]string) {
 	for k := r.u2(); k > 0 && !r.err; k-- {
 		typ := utf(r.u2())
+		var id, version string
 		for p := r.u2(); p > 0 && !r.err; p-- {
 			name := utf(r.u2())
 			tag, value := elementValue(r, utf, 0)
@@ -207,15 +209,23 @@ func modAnnotation(r *reader, utf func(int) string) (ids []string, mod string, d
 			}
 			switch {
 			case typ == "Lcpw/mods/fml/common/Mod;" && name == "modid":
-				ids, mod = append(ids, value), value
+				ids, mod, id = append(ids, value), value, value
 			case typ == "Lcpw/mods/fml/common/Mod;" && name == "dependencies":
 				deps = append(deps, value)
+			case typ == "Lcpw/mods/fml/common/Mod;" && name == "version", typ == "Lcpw/mods/fml/common/API;" && name == "apiVersion":
+				version = value
 			case typ == "Lcpw/mods/fml/common/API;" && name == "provides":
-				ids = append(ids, value)
+				ids, id = append(ids, value), value
 			}
 		}
+		if id != "" && version != "" {
+			if versions == nil {
+				versions = map[string]string{}
+			}
+			versions[strings.ToLower(id)] = version
+		}
 	}
-	return ids, mod, deps
+	return ids, mod, deps, versions
 }
 
 const maxAnnotationDepth = 32

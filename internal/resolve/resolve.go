@@ -363,6 +363,10 @@ func identify(ctx context.Context, pack *Pack, mods []*Mod, opts *Options) *reso
 			}
 			logx.Printf("%s: found in %s", m.FileName, strings.Join(found, ", "))
 		}
+		if m.gt != nil && m.gt.Mod.Source != "" && (m.cf != nil || m.mr != nil) {
+			logx.Printf("%s: gtnh only pins %s from %s, checking the original host instead", m.FileName, m.gt.Mod.Name, m.gt.Mod.Source)
+			m.gt = nil
+		}
 		if m.gt == nil {
 			m.gh = knownRepo(m)
 		}

@@ -48,17 +48,18 @@ func (l *StringList) UnmarshalJSON(b []byte) error {
 }
 
 type Jar struct {
-	Size       int64
-	SHA1       string
-	SHA512     string
-	Murmur2    uint32
-	Info       *ModInfo
-	Logo       []byte
-	LogoType   string
-	ModIDs     []string
-	Requires   []string
-	ClassMajor int
-	Valid      bool
+	Size        int64
+	SHA1        string
+	SHA512      string
+	Murmur2     uint32
+	Info        *ModInfo
+	Logo        []byte
+	LogoType    string
+	ModIDs      []string
+	ModVersions map[string]string `json:"-"`
+	Requires    []string
+	ClassMajor  int
+	Valid       bool
 }
 
 const maxLogoSize = 1 << 20
@@ -112,6 +113,12 @@ func parse(data []byte, withSHA512 bool) *Jar {
 		for _, mi := range list {
 			if mi.ModID != "" {
 				j.ModIDs = append(j.ModIDs, mi.ModID)
+				if mi.Version != "" {
+					if j.ModVersions == nil {
+						j.ModVersions = map[string]string{}
+					}
+					j.ModVersions[strings.ToLower(mi.ModID)] = mi.Version
+				}
 			}
 			if mi.UseDeps {
 				j.Requires = append(j.Requires, mi.Required...)

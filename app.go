@@ -1295,7 +1295,7 @@ func compatLoad(inputs []compatInput, cacheDir string) []compat.Jar {
 			}
 			jars[i] = compat.Jar{Name: in.name, Path: in.path, Index: x}
 			if in.jar != nil {
-				jars[i].ModIDs, jars[i].Requires = in.jar.ModIDs, in.jar.Requires
+				jars[i].ModIDs, jars[i].Requires, jars[i].Versions = in.jar.ModIDs, in.jar.Requires, in.jar.ModVersions
 				if in.jar.Info != nil {
 					jars[i].MCVersion = in.jar.Info.MCVersion
 				}

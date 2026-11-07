@@ -1,6 +1,7 @@
 package compat
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"slices"
@@ -17,6 +18,7 @@ const (
 	KindMissing   Kind = "missing"
 	KindDuplicate Kind = "duplicate"
 	KindGame      Kind = "game"
+	KindVersion   Kind = "version"
 )
 
 type Problem struct {
@@ -34,6 +36,7 @@ type Jar struct {
 	ModIDs    []string
 	Requires  []string
 	MCVersion string
+	Versions  map[string]string
 }
 
 type Env struct {
@@ -336,6 +339,89 @@ func (p *pack) missingProblems(add func(Problem)) {
 	}
 }
 
+type provider struct {
+	jar     int
+	version string
+}
+
+func (p *pack) providers() map[string]provider {
+	out := map[string]provider{}
+	for i, j := range p.jars {
+		for _, id := range j.Index.ModIDs {
+			key := strings.ToLower(id)
+			if _, ok := out[key]; ok {
+				continue
+			}
+			v := j.Index.Versions[key]
+			if v == "" && slices.Contains(j.Index.Mods, id) {
+				if v = j.Versions[key]; v == "" {
+					v = "1.0"
+				}
+			}
+			if v != "" && !strings.Contains(v, "${") && !strings.Contains(v, "@") {
+				out[key] = provider{jar: i, version: v}
+			}
+		}
+	}
+	return out
+}
+
+func requirementSpecs(j Jar) []string {
+	var out []string
+	for _, spec := range j.Requires {
+		out = append(out, strings.TrimSpace(spec))
+	}
+	for _, specs := range j.Index.Deps {
+		for _, s := range specs {
+			for _, part := range strings.Split(s, ";") {
+				part = strings.TrimSpace(part)
+				if !strings.HasPrefix(part, "required-") {
+					continue
+				}
+				if i := strings.Index(part, ":"); i >= 0 {
+					out = append(out, strings.TrimSpace(part[i+1:]))
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (p *pack) depFixed(j Jar, spec string) bool {
+	for _, f := range p.fixes {
+		if !slices.Contains(f.Deps, spec) {
+			continue
+		}
+		for _, c := range f.Classes {
+			if j.Index.Classes[c] != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *pack) versionProblems(add func(Problem)) {
+	have := p.providers()
+	for i, j := range p.jars {
+		for _, spec := range requirementSpecs(j) {
+			id, rng, ok := strings.Cut(spec, "@")
+			if !ok {
+				continue
+			}
+			prov, found := have[strings.ToLower(strings.TrimSpace(id))]
+			if !found || prov.jar == i {
+				continue
+			}
+			if inRange, parsed := fmlRangeContains(rng, prov.version); !parsed || inRange || p.depFixed(j, spec) {
+				continue
+			}
+			add(Problem{Jar: j.Name, Kind: KindVersion, Cause: p.jars[prov.jar].Name, Details: []string{fmt.Sprintf("%s %s, found %s", strings.TrimSpace(id), strings.TrimSpace(rng), prov.version)}})
+		}
+	}
+}
+
 func required(j Jar) []string {
 	var out []string
 	for _, spec := range j.Requires {
@@ -377,6 +463,7 @@ func Check(jars []Jar, env Env) []Problem {
 	p.missingProblems(add)
 	p.duplicateProblems(add)
 	p.gameProblems(env, add)
+	p.versionProblems(add)
 	return sorted(out)
 }
 
@@ -511,7 +598,7 @@ func Merge(found, introduced []Problem) []Problem {
 }
 
 func Summary(file string, problems []Problem) string {
-	var broken, missingIn, requires, duplicates, games []string
+	var broken, missingIn, requires, duplicates, games, versions []string
 	jvmdg := false
 	for _, p := range problems {
 		switch {
@@ -528,6 +615,8 @@ func Summary(file string, problems []Problem) string {
 			duplicates = append(duplicates, p.Cause)
 		case p.Kind == KindGame:
 			games = append(games, p.Cause)
+		case p.Kind == KindVersion:
+			versions = append(versions, p.Details...)
 		}
 	}
 	var parts []string
@@ -545,6 +634,9 @@ func Summary(file string, problems []Problem) string {
 	}
 	if len(duplicates) > 0 {
 		parts = append(parts, "is the same mod as "+strings.Join(uniqueSorted(duplicates), ", "))
+	}
+	if len(versions) > 0 {
+		parts = append(parts, "requires "+strings.Join(uniqueSorted(versions), "; "))
 	}
 	if len(requires) > 0 {
 		parts = append(parts, "requires "+strings.Join(uniqueSorted(requires), ", ")+", not in the modpack")

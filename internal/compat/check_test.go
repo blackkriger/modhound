@@ -175,3 +175,53 @@ func TestConstructorsAreNotInherited(t *testing.T) {
 		t.Fatalf("details = %v, want %v", got, want)
 	}
 }
+
+func TestFMLRanges(t *testing.T) {
+	cases := []struct {
+		rng, version string
+		want         bool
+	}{
+		{"[0.10,0.11)", "0.11.0", false},
+		{"[0.10,0.11)", "0.10.15", true},
+		{"[0.10,0.11)", "0.11.0-beta", true},
+		{"[0.10,0.11)", "0.11-SNAPSHOT", true},
+		{"[1.5.64-gtnh,)", "1.5.117-gtnh", true},
+		{"[1.5.64-gtnh,)", "1.5.63-gtnh", false},
+		{"[2.3.49-1.7.10,)", "2.3.48-1.7.10", false},
+		{"[1.0,2.0)", "2.0-rc1", true},
+		{"[1.0,2.0)", "2.0", false},
+		{"[1.0]", "1.0-final", true},
+		{"(,1.0]", "1.0-sp", false},
+		{"[rv3-beta-600,)", "rv3-beta-1099-GTNH", true},
+		{"[rv3-beta-600,)", "rv3-beta-599", false},
+		{"[0.0.1,)", "@VERSION@", false},
+		{"[1.0,1.1),[1.2,)", "1.1.5", false},
+		{"[1.0,1.1),[1.2,)", "1.2", true},
+		{"[0.3.2,1.7.10),[1.7.10-0.3.2,)", "1.7.10-0.3.2.jenkins191", true},
+	}
+	for _, c := range cases {
+		if got, ok := fmlRangeContains(c.rng, c.version); !ok || got != c.want {
+			t.Errorf("%s contains %s = %v %v, want %v", c.rng, c.version, got, ok, c.want)
+		}
+	}
+	if _, ok := fmlRangeContains("1.0", "2.0"); ok {
+		t.Error("a bare version is a recommendation, not a range")
+	}
+}
+
+func TestVersionRangeProblems(t *testing.T) {
+	lib := &Index{Classes: map[string]*Class{"lib/Main": {}}, ModIDs: []string{"OpenMods", "Mantle"}, Mods: []string{"OpenMods", "Mantle"}, Versions: map[string]string{"openmods": "0.11.0", "mantle": "1.7.10-0.3.2.jenkins191"}, Deps: map[string][]string{}}
+	user := func(name string) *Index {
+		return &Index{Classes: map[string]*Class{name: {}}, ModIDs: []string{name}, Mods: []string{name}, Deps: map[string][]string{strings.ToLower(name): {"required-after:OpenMods@[0.10,0.11);required-after:Mantle@[0.3.2,1.7.10),[1.7.10-0.3.2,);after:Other"}}}
+	}
+	patch := &Index{Classes: map[string]*Class{}, Deps: map[string][]string{}, Fixes: []Fix{{Classes: []string{"b/Mod"}, Deps: []string{"OpenMods@[0.10,0.11)"}}}}
+	var got []string
+	for _, p := range Check([]Jar{{Name: "lib.jar", Index: lib}, {Name: "a.jar", Index: user("a/Mod")}, {Name: "b.jar", Index: user("b/Mod")}, {Name: "patch.jar", Index: patch}}, Env{}) {
+		if p.Kind == KindVersion {
+			got = append(got, p.Jar+" "+p.Cause+" "+strings.Join(p.Details, ";"))
+		}
+	}
+	if want := []string{"a.jar lib.jar OpenMods [0.10,0.11), found 0.11.0"}; !slices.Equal(got, want) {
+		t.Fatalf("version problems = %v, want %v", got, want)
+	}
+}

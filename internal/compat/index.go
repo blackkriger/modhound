@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const indexVersion = 5
+const indexVersion = 6
 
 type Class struct {
 	Super   string
@@ -30,21 +30,23 @@ type DepDecl struct {
 }
 
 type Index struct {
-	Version int
-	Classes map[string]*Class
-	Refs    []ref
-	Uses    []string
-	ModIDs  []string
-	Mods    []string
-	Deps    map[string][]string
-	Jvmdg   []string
-	Decls   []DepDecl
-	Fixes   []Fix
+	Version  int
+	Classes  map[string]*Class
+	Refs     []ref
+	Uses     []string
+	ModIDs   []string
+	Mods     []string
+	Deps     map[string][]string
+	Versions map[string]string
+	Jvmdg    []string
+	Decls    []DepDecl
+	Fixes    []Fix
 }
 
 type Fix struct {
 	Classes []string `json:"classes"`
 	Refs    []string `json:"refs"`
+	Deps    []string `json:"deps"`
 }
 
 const fixesFile = "META-INF/modhound-fixes.json"
@@ -97,7 +99,7 @@ func build(path string) (*Index, error) {
 		return nil, err
 	}
 	defer z.Close()
-	x := &Index{Version: indexVersion, Classes: map[string]*Class{}, Deps: map[string][]string{}}
+	x := &Index{Version: indexVersion, Classes: map[string]*Class{}, Deps: map[string][]string{}, Versions: map[string]string{}}
 	var parsed []*class
 	for _, f := range z.File {
 		switch {
@@ -121,6 +123,17 @@ func build(path string) (*Index, error) {
 					x.Fixes = append(x.Fixes, root.Fixes...)
 				}
 			}
+		case f.Name == "version.properties":
+			if data, err := read(f); err == nil {
+				for _, line := range strings.Split(string(data), "\n") {
+					if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && strings.HasSuffix(k, ".version") {
+						id := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(k, ".version")))
+						if x.Versions[id] == "" {
+							x.Versions[id] = strings.TrimSpace(v)
+						}
+					}
+				}
+			}
 		case depsJSON.MatchString(f.Name):
 			if data, err := read(f); err == nil {
 				x.Decls = append(x.Decls, parseDecls(data)...)
@@ -134,6 +147,9 @@ func build(path string) (*Index, error) {
 		x.ModIDs = append(x.ModIDs, c.ModIDs...)
 		if c.Mod != "" {
 			x.Mods = append(x.Mods, c.Mod)
+		}
+		for id, v := range c.Versions {
+			x.Versions[id] = v
 		}
 		if c.Mod != "" && len(c.Deps) > 0 {
 			id := strings.ToLower(c.Mod)
