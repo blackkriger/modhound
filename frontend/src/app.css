@@ -89,12 +89,15 @@ html, body {
 }
 
 .m3-row:hover .m3-acts, .m3-acts:focus-within {
+    position: static;
+    flex: none;
+    margin-right: 6px;
     opacity: 1;
     pointer-events: auto;
 }
 
-.m3-row.has-acts:hover .m3-ver, .m3-row.has-acts:hover .m3-note {
-    visibility: hidden;
+.m3-row.has-acts:is(:hover, :has(.m3-acts:focus-within)) :is(.m3-ver, .m3-note) {
+    display: none;
 }
 
 .m3-act {
@@ -163,6 +166,91 @@ html, body {
     display: flex;
     flex-direction: column;
     gap: 8px;
+    overflow-wrap: anywhere;
+}
+
+.m3-review {
+    flex: none;
+}
+
+summary.m3-steps {
+    margin: -2px -8px;
+    cursor: pointer;
+    border-radius: 5px;
+}
+
+summary.m3-steps .m3-line {
+    width: auto;
+    margin: 0;
+    align-items: center;
+}
+
+summary.m3-steps .g {
+    display: flex;
+    color: var(--muted);
+}
+
+summary.m3-steps .i {
+    width: 12px;
+    height: 12px;
+}
+
+details:not([open]) > summary.m3-steps .i {
+    transform: rotate(-90deg);
+}
+
+summary.m3-steps:hover .m3-line,
+summary.m3-steps:focus-visible .m3-line {
+    background: var(--hover);
+    color: var(--fg);
+}
+
+summary.m3-steps + * {
+    margin-top: 8px;
+}
+
+.m3-review-items {
+    padding-left: 22px;
+    gap: 12px;
+}
+
+.m3-advice {
+    gap: 5px;
+}
+
+.m3-advice .m3-eyebrow {
+    line-height: 1.25;
+}
+
+.m3-advice + .m3-advice {
+    margin-top: 4px;
+}
+
+.m3-target-list {
+    margin-top: 4px;
+}
+
+.m3-target summary.m3-steps {
+    font: inherit;
+    font-size: 12.5px;
+}
+
+.m3-target summary.m3-steps .m3-line {
+    align-items: flex-start;
+}
+
+.m3-target .g {
+    margin-top: 3px;
+}
+
+.m3-target-static {
+    padding-left: 22px;
+}
+
+.m3-targets {
+    display: block;
+    color: var(--muted);
+    font: 11.5px/1.45 var(--mono);
 }
 
 .m3-notes-text {
@@ -244,12 +332,18 @@ html, body {
     }
 }
 
-.is-reveal .m3-insp > * {
+.is-reveal .m3-insp > *,
+.m3-last.is-enter,
+.m3-review {
     animation: m3-in .4s ease-out both;
 }
 
+details[open] > summary.m3-steps + *,
 .m3-row.is-new {
     animation: m3-in .32s ease-out both;
+}
+
+.m3-row.is-new {
     animation-delay: var(--enter, 0ms);
 }
 
@@ -259,16 +353,14 @@ html, body {
     }
 }
 
-.m3-last.is-enter {
-    animation: m3-in .4s ease-out both;
-}
-
 .m3-file.is-busy, .m3-note.is-busy, .m3-steps .is-busy {
     animation: m3-pulse 1.2s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .is-reveal .m3-insp > *, .m3-row.is-new, .m3-last.is-enter, .m3-file.is-busy, .m3-note.is-busy, .m3-steps .is-busy {
+    .is-reveal .m3-insp > *, .m3-row.is-new, .m3-last.is-enter,
+    .m3-review, details[open] > summary.m3-steps + *,
+    .m3-file.is-busy, .m3-note.is-busy, .m3-steps .is-busy {
         animation: none;
     }
 }

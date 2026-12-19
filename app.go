@@ -418,6 +418,9 @@ func (a *App) Check(root string) (*resolve.Pack, error) {
 	}
 	a.opened[pack.Root] = true
 	a.mu.Unlock()
+	a.compatMu.Lock()
+	a.compatKey = ""
+	a.compatMu.Unlock()
 	return pack, nil
 }
 
@@ -710,9 +713,19 @@ func compatInputs(pack *resolve.Pack) []compatInput {
 func (a *App) compatProblems(ctx context.Context, pack *resolve.Pack) []compat.Problem {
 	current := compatInputs(pack)
 	previous := a.previousVersions(pack, current)
-	lwjgl := compat.FindLWJGL(pack.Root, pack.MCVersion)
+	root := pack.Root
+	if pack.ModsDir != "" && strings.EqualFold(filepath.Base(pack.ModsDir), "mods") {
+		root = filepath.Dir(pack.ModsDir)
+	}
+	serverDir := ""
+	if a.store != nil {
+		serverDir, _ = a.store.Server(pack.Root)
+	}
+	lwjgl := compat.FindLWJGL(root, pack.MCVersion)
 	h := sha1.New()
 	fmt.Fprintln(h, pack.Root)
+	fmt.Fprintln(h, serverDir)
+	fmt.Fprintln(h, pack.MCVersion)
 	if lwjgl != nil {
 		fmt.Fprintln(h, lwjgl.Name)
 	}
@@ -731,7 +744,9 @@ func (a *App) compatProblems(ctx context.Context, pack *resolve.Pack) []compat.P
 	jars := compatLoad(current, cacheDir)
 	old := map[string]*compat.Index{}
 	for _, j := range compatLoad(previous, cacheDir) {
-		old[j.Name] = j.Index
+		if j.Index != nil {
+			old[j.Name] = j.Index
+		}
 	}
 	var list []compat.Jar
 	for _, j := range jars {
@@ -740,8 +755,9 @@ func (a *App) compatProblems(ctx context.Context, pack *resolve.Pack) []compat.P
 		}
 	}
 	var failed atomic.Bool
-	env := a.compatEnv(ctx, pack.Root, &failed)
+	env := a.compatEnv(ctx, root, &failed)
 	env.MCVersion = pack.MCVersion
+	env.Runtime = compat.DetectRuntime(root, env.MCVersion)
 	if lwjgl != nil {
 		if pl, err := compat.LoadPlatform(lwjgl, cacheDir); err == nil {
 			env.Platform = pl
@@ -750,6 +766,22 @@ func (a *App) compatProblems(ctx context.Context, pack *resolve.Pack) []compat.P
 		}
 	}
 	problems := compat.Merge(compat.Check(list, env), compat.Replaced(list, old, env))
+	if !env.Dedicated && serverDir != "" && !fsx.IsRemote(serverDir) {
+		if dir, err := fsx.ModsDir(fsx.Local, serverDir); err == nil {
+			if paths, err := fsx.ListJars(fsx.Local, dir); err == nil {
+				problems = append(problems, compat.ServerProblems(paths, list)...)
+			}
+		}
+	}
+	for i, j := range jars {
+		if j.Index == nil {
+			failed.Store(true)
+			problems = append(problems, compat.Problem{Jar: current[i].name, Kind: compat.KindUnreadable, Severe: true})
+		}
+	}
+	if ctx.Err() == nil {
+		problems = env.Review(root, cacheDir, list, problems)
+	}
 	if problems == nil {
 		problems = []compat.Problem{}
 	}
@@ -1293,7 +1325,13 @@ func compatLoad(inputs []compatInput, cacheDir string) []compat.Jar {
 				logx.Printf("compat: %s not indexed: %v", in.path, err)
 				return
 			}
-			jars[i] = compat.Jar{Name: in.name, Path: in.path, Index: x}
+			if in.jar == nil {
+				x.Refs, x.Uses = nil, nil
+				for _, class := range x.Classes {
+					class.Calls, class.Flags = nil, nil
+				}
+			}
+			jars[i] = compat.Jar{Name: in.name, Path: in.path, Index: x, SHA1: in.key}
 			if in.jar != nil {
 				jars[i].ModIDs, jars[i].Requires, jars[i].Versions = in.jar.ModIDs, in.jar.Requires, in.jar.ModVersions
 				if in.jar.Info != nil {
@@ -1357,7 +1395,8 @@ func (a *App) compatWarnings(ctx context.Context, pack *resolve.Pack, done []ins
 		}
 		if text := compat.Summary(r.FileTo, own); text != "" {
 			out[r.ID] = text
-			logx.Printf("compat: %s: %s", r.FileTo, text)
+			summary, _, _ := strings.Cut(text, "\n")
+			logx.Printf("compat: %s: %s", r.FileTo, summary)
 		}
 	}
 	return out

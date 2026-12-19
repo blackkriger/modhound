@@ -13,24 +13,46 @@ import (
 type Kind string
 
 const (
-	KindAPI       Kind = "api"
-	KindJvmdg     Kind = "jvmdg"
-	KindMissing   Kind = "missing"
-	KindDuplicate Kind = "duplicate"
-	KindGame      Kind = "game"
-	KindVersion   Kind = "version"
+	KindAPI         Kind = "api"
+	KindJvmdg       Kind = "jvmdg"
+	KindMissing     Kind = "missing"
+	KindDuplicate   Kind = "duplicate"
+	KindGame        Kind = "game"
+	KindVersion     Kind = "version"
+	KindLinkage     Kind = "linkage"
+	KindAbstract    Kind = "abstract"
+	KindShadow      Kind = "shadow"
+	KindMixin       Kind = "mixin"
+	KindRuntime     Kind = "runtime"
+	KindUnreadable  Kind = "unreadable"
+	KindPatch       Kind = "patch"
+	KindOrder       Kind = "order"
+	KindTransform   Kind = "transform"
+	KindForge       Kind = "forge"
+	KindJava        Kind = "java"
+	KindJavaHint    Kind = "javahint"
+	KindSide        Kind = "side"
+	KindClientCode  Kind = "clientcode"
+	KindConfigID    Kind = "configid"
+	KindRegistryLog Kind = "registrylog"
+	KindConfigDiff  Kind = "configdiff"
+	KindPartial     Kind = "partial"
 )
 
 type Problem struct {
-	Jar     string   `json:"jar"`
-	Kind    Kind     `json:"kind"`
-	Cause   string   `json:"cause"`
-	Details []string `json:"details"`
-	Severe  bool     `json:"severe"`
+	Jar        string   `json:"jar"`
+	Kind       Kind     `json:"kind"`
+	Cause      string   `json:"cause"`
+	Details    []string `json:"details"`
+	signatures []string
+	Severe     bool     `json:"severe"`
+	Advice     []Advice `json:"advice"`
+	mixins     []mixinFinding
 }
 
 type Jar struct {
 	Name      string
+	SHA1      string
 	Path      string
 	Index     *Index
 	ModIDs    []string
@@ -40,6 +62,7 @@ type Jar struct {
 }
 
 type Env struct {
+	Runtime
 	JvmdgClasses func(version string) (map[string]bool, error)
 	Platform     *Platform
 	MCVersion    string
@@ -67,17 +90,28 @@ func isPlatform(name string) bool {
 }
 
 type pack struct {
-	jars   []Jar
-	owners map[string][]int
-	pkgs   map[string]map[int]int
-	fixes  []Fix
-	fixed  map[int]map[string]bool
+	jars        []Jar
+	owners      map[string][]int
+	pkgs        map[string]map[int]int
+	fixes       []Fix
+	fixed       map[int]map[string]bool
+	rules       map[string][]accessRule
+	transformed map[string]bool
+	repairs     map[string]map[string]bool
 }
 
 func newPack(jars []Jar) *pack {
 	p := &pack{jars: jars, owners: map[string][]int{}, pkgs: map[string]map[int]int{}, fixed: map[int]map[string]bool{}}
+	p.rules = map[string][]accessRule{}
+	p.transformed = map[string]bool{}
+	p.repairs = map[string]map[string]bool{}
 	for i, j := range jars {
-		p.fixes = append(p.fixes, j.Index.Fixes...)
+		for _, rule := range j.Index.AccessRules {
+			p.rules[rule.Class] = append(p.rules[rule.Class], rule)
+		}
+		for _, name := range j.Index.Transformed {
+			p.transformed[name] = true
+		}
 		for name := range j.Index.Classes {
 			p.owners[name] = append(p.owners[name], i)
 			pkg := path.Dir(name)
@@ -150,7 +184,7 @@ func (p *pack) resolve(r ref) (outcome, int) {
 }
 
 func (p *pack) patched(i int, r ref) bool {
-	return p.fixedSet(i)[r.Owner+"."+r.Name]
+	return p.fixedSet(i)[r.Owner+"."+r.Name+" "+r.Desc]
 }
 
 func (p *pack) patchedClass(i int, name string) bool {
@@ -167,37 +201,31 @@ func (p *pack) fixedSet(i int) map[string]bool {
 }
 
 func (p *pack) fixedRefs(j Jar) map[string]bool {
-	classes := map[string]bool{}
-	declared := map[string]bool{}
-	for _, f := range p.fixes {
-		inJar := false
-		for _, c := range f.Classes {
-			if j.Index.Classes[c] != nil {
-				classes[c], inJar = true, true
-			}
-		}
-		if inJar {
-			for _, r := range f.Refs {
-				declared[r] = true
-			}
+	for name := range p.repairs {
+		if j.Index.Classes[name] != nil && j.Path != "" {
+			return coveredRefs(j.Path, p.repairs)
 		}
 	}
-	if len(declared) == 0 || j.Path == "" {
-		return nil
+	return nil
+}
+
+func apiProblem(jar, cause string, refs []ref) Problem {
+	p := Problem{Jar: jar, Kind: KindAPI, Cause: cause}
+	for _, r := range refs {
+		if r.Kind == 0 {
+			p.Details = append(p.Details, dotted(r.Owner))
+			p.signatures = append(p.signatures, dotted(r.Owner))
+		} else {
+			p.Details = append(p.Details, describe(r))
+			p.signatures = append(p.signatures, symbol(r.Owner, member(r.Kind, r.Name, r.Desc)))
+		}
 	}
-	elsewhere, err := classRefs(j.Path, classes)
-	if err != nil {
-		return nil
-	}
-	for r := range elsewhere {
-		delete(declared, r)
-	}
-	return declared
+	return p
 }
 
 func (p *pack) apiProblems(add func(Problem)) {
 	for i, j := range p.jars {
-		byCause := map[int][]string{}
+		byCause := map[int][]ref{}
 		for _, r := range j.Index.Refs {
 			if isPlatform(r.Owner) {
 				continue
@@ -210,7 +238,7 @@ func (p *pack) apiProblems(add func(Problem)) {
 				continue
 			}
 			if res, _ := p.resolve(r); res == missing && !p.patched(i, r) {
-				byCause[o] = append(byCause[o], describe(r))
+				byCause[o] = append(byCause[o], r)
 			}
 		}
 		for _, name := range j.Index.Uses {
@@ -221,11 +249,11 @@ func (p *pack) apiProblems(add func(Problem)) {
 				continue
 			}
 			if o := p.home(name); o >= 0 && o != i && !p.patchedClass(i, name) {
-				byCause[o] = append(byCause[o], dotted(name))
+				byCause[o] = append(byCause[o], ref{Owner: name})
 			}
 		}
-		for o, details := range byCause {
-			add(Problem{Jar: j.Name, Kind: KindAPI, Cause: p.jars[o].Name, Details: details})
+		for o, refs := range byCause {
+			add(apiProblem(j.Name, p.jars[o].Name, refs))
 		}
 	}
 }
@@ -237,9 +265,13 @@ func (p *pack) jvmdgProblems(env Env, add func(Problem)) {
 		}
 	}
 	version, by := "", ""
+	java := env.Java
+	if java == 0 {
+		java = 8
+	}
 	for _, j := range p.jars {
 		for _, d := range j.Index.Decls {
-			if d.Artifact != jvmdgArtifact || d.MinJava > 8 || (d.MaxJava != 0 && d.MaxJava < 8) {
+			if d.Artifact != jvmdgArtifact || d.MinJava > java || (d.MaxJava != 0 && d.MaxJava < java) {
 				continue
 			}
 			if version == "" || compareVersions(d.Version, version) > 0 {
@@ -295,6 +327,7 @@ func (p *pack) duplicateProblems(add func(Problem)) {
 }
 
 var gameVersion = regexp.MustCompile(`^1\.(\d+)(?:\.(?:\d+|x))?$`)
+var gameRange = regexp.MustCompile(`^[\[\](),.0-9 ]+$`)
 
 func gameMinor(v string) string {
 	m := gameVersion.FindStringSubmatch(strings.Trim(strings.ToLower(strings.TrimSpace(v)), "[]"))
@@ -310,6 +343,21 @@ func (p *pack) gameProblems(env Env, add func(Problem)) {
 		return
 	}
 	for _, j := range p.jars {
+		explicit := false
+		for _, rng := range j.Index.GameRanges {
+			if !gameRange.MatchString(rng) || strings.Contains(env.MCVersion, "x") {
+				continue
+			}
+			if ok, parsed := fmlRangeContains(rng, env.MCVersion); parsed {
+				explicit = true
+				if !ok {
+					add(Problem{Jar: j.Name, Kind: KindGame, Cause: rng, Details: []string{env.MCVersion}})
+				}
+			}
+		}
+		if explicit {
+			continue
+		}
 		if got := gameMinor(j.MCVersion); got != "" && got != want {
 			add(Problem{Jar: j.Name, Kind: KindGame, Cause: strings.TrimSpace(j.MCVersion), Details: []string{env.MCVersion}})
 		}
@@ -456,8 +504,15 @@ func modID(s string) string {
 func Check(jars []Jar, env Env) []Problem {
 	p := newPack(jars)
 	var out []Problem
-	add := func(pr Problem) { out = append(out, pr) }
+	add := func(pr Problem) {
+		pr.Severe = pr.Kind.severe()
+		out = append(out, pr)
+	}
+	p.preparePatches(add)
 	p.apiProblems(add)
+	p.runtimeProblems(env.Runtime, add)
+	p.orderProblems(add)
+	p.linkageProblems(add)
 	p.platformProblems(env, add)
 	p.jvmdgProblems(env, add)
 	p.missingProblems(add)
@@ -468,34 +523,47 @@ func Check(jars []Jar, env Env) []Problem {
 }
 
 func Replaced(jars []Jar, old map[string]*Index, env Env) []Problem {
+	if len(old) == 0 {
+		return nil
+	}
 	after := newPack(jars)
+	after.preparePatches(nil)
 	beforeJars := slices.Clone(jars)
 	for i, j := range beforeJars {
-		if x, ok := old[j.Name]; ok {
+		if x := old[j.Name]; x != nil {
 			beforeJars[i].Index = x
 		}
 	}
 	before := newPack(beforeJars)
 	var out []Problem
 	for i, j := range jars {
-		if _, ok := old[j.Name]; ok {
-			continue
-		}
-		byCause := map[int][]string{}
+		byCause := map[int][]ref{}
 		for _, r := range j.Index.Refs {
+			if IsPlatform(r.Owner) || after.transformed[r.Owner] {
+				continue
+			}
 			res, at := before.resolve(r)
 			if res != found || at < 0 {
 				continue
 			}
-			if _, replaced := old[jars[at].Name]; !replaced {
+			if old[jars[at].Name] == nil {
 				continue
 			}
 			if now, _ := after.resolve(r); (now == missing || now == unknown && !srgName(r.Name)) && at != i && !after.patched(i, r) {
-				byCause[at] = append(byCause[at], describe(r))
+				byCause[at] = append(byCause[at], r)
 			}
 		}
-		for o, details := range byCause {
-			out = append(out, Problem{Jar: j.Name, Kind: KindAPI, Cause: jars[o].Name, Details: details})
+		for _, name := range j.Index.Uses {
+			if IsPlatform(name) || len(after.owners[name]) != 0 || len(before.owners[name]) != 1 || after.transformed[name] {
+				continue
+			}
+			at := before.owners[name][0]
+			if at != i && old[jars[at].Name] != nil && !after.patchedClass(i, name) {
+				byCause[at] = append(byCause[at], ref{Owner: name})
+			}
+		}
+		for o, refs := range byCause {
+			out = append(out, apiProblem(j.Name, jars[o].Name, refs))
 		}
 	}
 	return sorted(out)
@@ -509,12 +577,17 @@ func sorted(ps []Problem) []Problem {
 	for i := range ps {
 		sort.Strings(ps[i].Details)
 		ps[i].Details = slices.Compact(ps[i].Details)
+		slices.Sort(ps[i].signatures)
+		ps[i].signatures = slices.Compact(ps[i].signatures)
 	}
 	sort.Slice(ps, func(a, b int) bool {
 		if ps[a].Jar != ps[b].Jar {
 			return ps[a].Jar < ps[b].Jar
 		}
-		return ps[a].Cause < ps[b].Cause
+		if ps[a].Cause != ps[b].Cause {
+			return ps[a].Cause < ps[b].Cause
+		}
+		return ps[a].Kind < ps[b].Kind
 	})
 	return ps
 }
@@ -576,12 +649,20 @@ func SplitOutsideBrackets(s string) []string {
 	return append(out, s[start:])
 }
 
+func (k Kind) severe() bool {
+	switch k {
+	case KindAPI, KindShadow, KindMixin, KindRuntime, KindPatch, KindTransform, KindClientCode, KindJavaHint, KindConfigID, KindConfigDiff, KindRegistryLog, KindPartial:
+		return false
+	}
+	return true
+}
+
 func Merge(found, introduced []Problem) []Problem {
 	key := func(p Problem) string { return string(p.Kind) + "|" + p.Jar + "|" + p.Cause }
 	out := slices.Clone(found)
 	at := map[string]int{}
 	for i := range out {
-		out[i].Severe = out[i].Kind != KindAPI
+		out[i].Severe = out[i].Kind.severe()
 		at[key(out[i])] = i
 	}
 	for _, p := range introduced {
@@ -589,6 +670,7 @@ func Merge(found, introduced []Problem) []Problem {
 		if i, ok := at[key(p)]; ok {
 			out[i].Severe = true
 			out[i].Details = append(out[i].Details, p.Details...)
+			out[i].signatures = append(out[i].signatures, p.signatures...)
 			continue
 		}
 		at[key(p)] = len(out)
@@ -598,15 +680,36 @@ func Merge(found, introduced []Problem) []Problem {
 }
 
 func Summary(file string, problems []Problem) string {
-	var broken, missingIn, requires, duplicates, games, versions []string
+	var broken, missingIn, requires, duplicates, games, versions, conflicts, parts []string
+	var guidance []string
+	targets := map[string][]string{}
+	unreadable := false
 	jvmdg := false
 	for _, p := range problems {
+		provider := (p.Kind == KindAPI || p.Kind == KindLinkage || p.Kind == KindAbstract) && p.Cause == file
+		if p.Severe && (p.Jar == file || provider) {
+			for _, a := range p.Advice {
+				line := "      " + a.Risk + ". " + a.Impact + " " + a.Action
+				if !slices.Contains(guidance, line) {
+					guidance = append(guidance, line)
+				}
+				if len(a.Targets) > 0 && (p.Kind == KindAPI || p.Kind == KindLinkage || p.Kind == KindAbstract) {
+					targets[line] = append(targets[line], "        "+p.Jar+" + "+p.Cause+"  "+strings.Join(a.Targets, ", "))
+				}
+			}
+		}
 		switch {
-		case p.Kind == KindAPI && p.Cause == file:
+		case provider:
 			broken = append(broken, p.Jar)
 		case p.Jar != file:
 		case p.Kind == KindAPI:
 			missingIn = append(missingIn, p.Cause)
+		case p.Kind == KindLinkage || p.Kind == KindAbstract:
+			conflicts = append(conflicts, p.Cause)
+		case p.Kind == KindUnreadable:
+			unreadable = true
+		case p.Kind == KindOrder || p.Kind == KindForge || p.Kind == KindJava || p.Kind == KindSide:
+			parts = append(parts, p.Details...)
 		case p.Kind == KindJvmdg:
 			jvmdg = true
 		case p.Kind == KindMissing:
@@ -619,7 +722,12 @@ func Summary(file string, problems []Problem) string {
 			versions = append(versions, p.Details...)
 		}
 	}
-	var parts []string
+	if unreadable {
+		parts = append(parts, "contains unreadable Java classes")
+	}
+	if len(conflicts) > 0 {
+		parts = append(parts, "has incompatible code with "+strings.Join(uniqueSorted(conflicts), ", "))
+	}
 	if len(games) > 0 {
 		parts = append(parts, "is made for Minecraft "+strings.Join(uniqueSorted(games), ", "))
 	}
@@ -641,7 +749,16 @@ func Summary(file string, problems []Problem) string {
 	if len(requires) > 0 {
 		parts = append(parts, "requires "+strings.Join(uniqueSorted(requires), ", ")+", not in the modpack")
 	}
-	return strings.Join(parts, "; ")
+	summary := strings.Join(parts, "; ")
+	if summary != "" && len(guidance) > 0 {
+		for i, line := range guidance {
+			if rows := targets[line]; len(rows) > 0 {
+				guidance[i] += "\n" + strings.Join(uniqueSorted(rows), "\n")
+			}
+		}
+		return summary + "\n" + strings.Join(guidance, "\n")
+	}
+	return summary
 }
 
 func uniqueSorted(s []string) []string {

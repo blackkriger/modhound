@@ -213,10 +213,14 @@
 /* same markup at any size: pixel art fills the box, banners are letterboxed, logos are contained */
 .m3-icon img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .m3-icon img.is-pixel { image-rendering: pixelated; }
-.m3-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.m3-ver { flex: none; font: 12px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+.m3-name, .m3-ver, .m3-note { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.m3-name, .m3-dated { flex: 1; min-width: min(36%, 176px); }
+.m3-dated { display: flex; flex-wrap: wrap; column-gap: 10px; height: 20px; line-height: 20px; overflow: clip; }
+.m3-dated .m3-name { flex: 1 0 auto; max-width: 100%; }
+.m3-ver { font: 12px/1 var(--mono); color: var(--muted); }
 .m3-ver b { font-weight: 500; color: var(--fg); }
-.m3-note { flex: none; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.m3-note { flex: none; font-size: 12px; color: var(--muted); }
+.m3-row-main > .m3-note { max-width: 32%; }
 .m3-note--bad { color: var(--danger); }
 .m3-tail { padding: 12px 10px 4px 34px; font: 12px/1.4 var(--mono); color: var(--muted); }
 

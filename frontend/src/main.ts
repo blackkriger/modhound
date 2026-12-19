@@ -54,6 +54,7 @@ const state = {
     unchecked: new Set<string>(),
     undoPicked: new Set<string>(),
     problems: [] as compat.Problem[],
+    checkingCompat: false,
     offers: new Map<string, resolve.Offer | null | undefined>(),
     adding: [] as string[],
     crash: null as main.Crash | null,
@@ -157,7 +158,10 @@ function morph(from: Node, to: Node) {
         if (from.nodeValue !== to.nodeValue) from.nodeValue = to.nodeValue;
         return;
     }
-    for (const {name} of Array.from(from.attributes)) if (!to.hasAttribute(name)) from.removeAttribute(name);
+    for (const {name} of Array.from(from.attributes)) {
+        if (name === 'open' && from instanceof HTMLDetailsElement && from.textContent === to.textContent) continue;
+        if (!to.hasAttribute(name)) from.removeAttribute(name);
+    }
     for (const {name, value} of Array.from(to.attributes)) if (from.getAttribute(name) !== value) from.setAttribute(name, value);
     if (from instanceof HTMLInputElement && to instanceof HTMLInputElement) {
         if (from.checked !== to.checked) from.checked = to.checked;
@@ -263,7 +267,7 @@ function problemsOf(m: resolve.Mod): { own: compat.Problem[]; caused: compat.Pro
         const caused = new Map<string, compat.Problem[]>();
         for (const p of state.problems) {
             own.set(p.jar, [...(own.get(p.jar) ?? []), p]);
-            if (p.kind === 'api') caused.set(p.cause, [...(caused.get(p.cause) ?? []), p]);
+            if (['api', 'linkage', 'abstract', 'shadow', 'mixin', 'runtime', 'transform', 'registrylog'].includes(p.kind)) caused.set(p.cause, [...(caused.get(p.cause) ?? []), p]);
         }
         problemIndex = {src: state.problems, own, caused};
     }
@@ -274,6 +278,14 @@ function problemsOf(m: resolve.Mod): { own: compat.Problem[]; caused: compat.Pro
 function hasSevere(m: resolve.Mod): boolean {
     const {own, caused} = problemsOf(m);
     return own.some(p => p.severe) || caused.some(p => p.severe);
+}
+
+function needsAttention(m: resolve.Mod): boolean {
+    return !m.skipped && (isNeed(m) || hasSevere(m));
+}
+
+function inAttentionSection(m: resolve.Mod): boolean {
+    return (state.mode === 'report' || state.kindsOn.need || !!state.q.trim()) && needsAttention(m);
 }
 
 function modByFile(file: string): resolve.Mod | undefined {
@@ -345,24 +357,110 @@ function modName(file: string): string {
     return file;
 }
 
-function problemNote(m: resolve.Mod): { text: string; severe: boolean } {
+const severeLabels: Record<string, string> = {
+    order: 'load order cycle', forge: 'incompatible Forge version', java: 'needs a newer Java version',
+    side: 'client code on server', unreadable: 'could not read mod code', jvmdg: 'needs JvmDowngrader classes',
+    abstract: 'incompatible mod code', linkage: 'incompatible mod code', api: 'missing API',
+    duplicate: 'duplicate mod', version: 'wrong dependency version',
+};
+
+function problemNote(m: resolve.Mod): string {
     const {own, caused} = problemsOf(m);
-    const first = own.find(p => p.kind === 'duplicate') ?? own.find(p => p.kind === 'game') ?? own.find(p => p.severe) ?? own[0];
-    if (first?.kind === 'api') return {text: first.severe ? `incompatible with ${modName(first.cause)}` : `may not work with ${modName(first.cause)}`, severe: first.severe};
-    if (first?.kind === 'jvmdg') return {text: 'needs JvmDowngrader classes', severe: true};
-    if (first?.kind === 'missing') return {text: `requires ${first.cause}`, severe: true};
-    if (first?.kind === 'duplicate') return {text: `duplicate of ${modName(first.cause)}`, severe: true};
-    if (first?.kind === 'game') return {text: `made for Minecraft ${first.cause}`, severe: true};
-    if (first?.kind === 'version') return {text: `needs another ${modName(first.cause)} version`, severe: true};
-    const severe = caused.filter(p => p.severe).length;
-    if (severe) return {text: `breaks ${severe} ${plural(severe, 'mod', 'mods')}`, severe: true};
-    if (caused.length) return {text: `may break ${caused.length} ${plural(caused.length, 'mod', 'mods')}`, severe: false};
-    return {text: '', severe: false};
+    const first = own.find(p => p.severe && p.kind === 'duplicate') ?? own.find(p => p.severe && p.kind === 'game') ?? own.find(p => p.severe);
+    if (first?.kind === 'missing') return `requires ${first.cause}`;
+    if (first?.kind === 'game') return `made for Minecraft ${first.cause}`;
+    if (first) return severeLabels[first.kind] ?? 'compatibility issue';
+    const count = new Set(caused.filter(p => p.severe).map(p => p.jar)).size;
+    return count ? `conflicts with ${count} ${plural(count, 'mod', 'mods')}` : '';
 }
 
-function listed(details: string[]): string {
-    const shown = details.slice(0, 6).join(', ');
-    return details.length > 6 ? `${shown} and ${details.length - 6} more` : shown;
+function reviewSummary(label: string, count: number, heading = false): string {
+    return `<summary class="m3-steps"><span class="m3-line">
+        <span class="g" aria-hidden="true">${icon.chevron}</span>
+        <span class="t${heading ? ' m3-eyebrow' : ''}">${esc(label)}</span>
+        <span class="n m3-num">${count}</span>
+    </span></summary>`;
+}
+
+type AdviceEntry = {problem: compat.Problem; advice: compat.Advice};
+
+function compatibilityMod(file: string): string {
+    const mod = modByFile(file);
+    if (!mod) return file;
+    const updated = state.mode === 'report' ? state.report?.installed?.find(r => r.fileTo === file) : undefined;
+    const version = updated?.to || mod.version;
+    return version ? `${mod.name} ${version}` : mod.name;
+}
+
+function adviceEntryHTML({problem: p, advice: a}: AdviceEntry): string {
+    const pair = ['api', 'linkage', 'abstract', 'shadow', 'mixin', 'runtime', 'transform', 'registrylog', 'duplicate', 'version'].includes(p.kind);
+    const title = p.jar ? compatibilityMod(p.jar) : 'Configuration check';
+    const subject = pair && p.cause ? `${title} + ${compatibilityMod(p.cause)}` : title;
+    const targets = a.targets ?? [];
+    const details = a.details ?? p.details ?? [];
+    const visible = targets.slice(0, 3);
+    const rest = targets.length - visible.length;
+    const preview = visible.map(t => esc(t).replace(/\.(?=[a-zA-Z_$])/g, '.<wbr>')).join(', ');
+    const hint = preview ? `<span class="m3-targets">${preview}${rest ? ` +${rest}` : ''}</span>` : '';
+    const label = `<span class="t"><strong>${esc(subject)}</strong>${hint}</span>`;
+    const offer = p.kind === 'missing' ? offerHTML(p.cause) : '';
+    const lines = p.kind === 'duplicate' ? [p.jar, p.cause] : details;
+    if (offer || !lines.length || (lines.length === 1 && !rest && lines[0] === targets[0])) {
+        return `<div class="m3-reason m3-target-static">${label}${offer ? `<div>${offer}</div>` : ''}</div>`;
+    }
+    return `<details class="m3-target">
+        <summary class="m3-steps"><span class="m3-line">
+            <span class="g" aria-hidden="true">${icon.chevron}</span>
+            ${label}
+        </span></summary>
+        <pre class="m3-notes-text">${esc(lines.join(p.kind === 'mixin' ? '\n\n' : '\n'))}</pre>
+    </details>`;
+}
+
+function advisoriesHTML(problems: compat.Problem[]): string {
+    const groups = new Map<string, AdviceEntry[]>();
+    for (const problem of problems) {
+        for (const advice of problem.advice ?? []) {
+            const key = JSON.stringify([problem.kind, problem.severe, advice.risk, advice.action]);
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key)!.push({problem, advice});
+        }
+    }
+    return Array.from(groups.values(), entries => {
+        const {problem, advice} = entries[0];
+        const impacts = new Set(entries.map(entry => entry.advice.impact));
+        return `<div class="m3-notes m3-advice">
+            <span class="m3-eyebrow${problem.severe ? ' m3-bad' : ''}">${esc(advice.risk)}</span>
+            <p class="m3-reason">${esc([...impacts].join(' '))}</p>
+            <p class="m3-reason is-muted">${esc(advice.action)}</p>
+            <div class="m3-notes m3-target-list">${entries.map(adviceEntryHTML).join('')}</div>
+        </div>`;
+    }).join('');
+}
+
+const reviewLabels: Record<string, string> = {
+    transform: 'overlapping transformers', javahint: 'check Java version', clientcode: 'check server compatibility',
+    configdiff: 'config changed after update', registrylog: 'ID conflict in the game log',
+    api: 'missing references', shadow: 'bundled classes', mixin: 'mixin targets',
+    runtime: 'runtime patches', partial: 'incomplete checks', patch: 'patch targets', configid: 'possible ID conflicts',
+};
+
+function compatibilityReview(): string {
+    const notes = state.problems.filter(p => !p.severe);
+    if (!notes.length) return '';
+    const groups = new Map<string, compat.Problem[]>();
+    for (const p of notes) {
+        const label = reviewLabels[p.kind] ?? 'other checks';
+        if (!groups.has(label)) groups.set(label, []);
+        groups.get(label)!.push(p);
+    }
+    return `<details class="m3-review">
+        ${reviewSummary('Compatibility notes', notes.length, true)}
+        <div class="m3-notes">${Array.from(groups, ([label, entries]) => `<details>
+            ${reviewSummary(label.charAt(0).toUpperCase() + label.slice(1), entries.length)}
+            <div class="m3-notes m3-review-items">${advisoriesHTML(entries)}</div>
+        </details>`).join('')}</div>
+    </details>`;
 }
 
 function isDuplicate(m: resolve.Mod): boolean {
@@ -370,23 +468,10 @@ function isDuplicate(m: resolve.Mod): boolean {
 }
 
 function problemsHTML(m: resolve.Mod): string {
-    const dup = isDuplicate(m);
-    const own = problemsOf(m).own.filter(p => !dup || p.kind === 'duplicate');
-    const caused = dup ? [] : problemsOf(m).caused;
+    const {own, caused} = problemsOf(m);
     if (!own.length && !caused.length) return '';
-    const lines: [string, boolean, string][] = [
-        ...own.map((p): [string, boolean, string] => {
-            if (p.kind === 'api') return [`Uses ${listed(p.details)}, which ${modName(p.cause)} does not have.`, p.severe, ''];
-            if (p.kind === 'jvmdg') return [p.cause ? `Needs ${listed(p.details)}, which ${p.cause} does not have.` : 'Needs the JvmDowngrader runtime, which no mod in the modpack provides.', true, ''];
-            if (p.kind === 'duplicate') return [`The same mod (${p.details[0]}) as ${modName(p.cause)}. Forge will not start with both.`, true, ''];
-            if (p.kind === 'game') return [`Made for Minecraft ${p.cause}, not ${p.details[0]}.`, true, ''];
-            if (p.kind === 'version') return [`Requires ${p.details[0]}. Forge will not start.`, true, ''];
-            return [`Requires ${p.cause}, which is not in the modpack.`, true, offerHTML(p.cause)];
-        }),
-        ...caused.map((p): [string, boolean, string] => [`${modName(p.jar)} uses ${listed(p.details)}, which this version does not have.`, p.severe, '']),
-    ];
-    lines.sort((a, b) => Number(b[1]) - Number(a[1]));
-    return `<div class="m3-notes"><span class="m3-eyebrow">Take notice</span>${lines.map(([l, severe, offer]) => `<p class="m3-reason ${severe ? 'm3-bad' : 'is-muted'}">${esc(l)}</p>${offer ? `<p class="m3-reason">${offer}</p>` : ''}`).join('')}</div>`;
+    const lines = [...own, ...caused].sort((a, b) => Number(b.severe) - Number(a.severe));
+    return `<div class="m3-notes"><span class="m3-eyebrow">Take notice</span>${advisoriesHTML(lines)}</div>`;
 }
 
 function offerHTML(modId: string): string {
@@ -469,16 +554,25 @@ window.addEventListener('focus', () => {
 
 async function refreshCompat() {
     const seq = ++compatSeq;
+    state.checkingCompat = true;
+    renderFoot();
     let problems: compat.Problem[] = [];
     try {
         problems = (await Compat()) ?? [];
-    } catch {
-        problems = [];
+    } catch (e) {
+        if (seq !== compatSeq) return;
+        state.checkingCompat = false;
+        state.error = `Compatibility check failed. ${String(e)}`;
+        renderFoot();
+        return;
     }
+    if (seq !== compatSeq) return;
+    state.checkingCompat = false;
+    state.problems = problems;
+    if (state.mode === 'ready' || state.mode === 'report') render();
     const latestCrash = await Crash().catch(() => null);
     const latestLog = await LogProblems().catch(() => null);
     if (seq !== compatSeq) return;
-    state.problems = problems;
     state.crash = visibleCrash(latestCrash);
     state.log = visibleLog(latestLog);
     state.orphans = new Map();
@@ -561,6 +655,12 @@ function removedNeededBy(it: backup.Item): number {
     return new Set(state.problems.filter(p => p.kind === 'missing' && ids.has(p.cause)).map(p => p.jar)).size;
 }
 
+function rowLabel(name: string, note: string, date: string): string {
+    const label = `<span class="m3-name" title="${esc(name)}">${esc(name)}</span>`;
+    if (note || !date) return label + note;
+    return `<span class="m3-dated">${label}<span class="m3-note">${esc(date)}</span></span>`;
+}
+
 function removedRowHTML(it: backup.Item): string {
     const id = `removed|${it.key}|${it.oldFile}`;
     const restoring = state.undoActive.includes(id);
@@ -569,15 +669,14 @@ function removedRowHTML(it: backup.Item): string {
     const needed = removedNeededBy(it);
     const note = restoring
         ? '<span class="m3-note is-busy">restoring…</span>'
-        : needed ? `<span class="m3-note m3-note--bad">needed by ${needed} ${plural(needed, 'mod', 'mods')}</span>` : when ? `<span class="m3-note">${esc(when)}</span>` : '';
+        : needed ? `<span class="m3-note m3-note--bad">needed by ${needed} ${plural(needed, 'mod', 'mods')}</span>` : '';
     return `<div class="m3-row${restoring ? '' : ' has-acts'}" data-id="${esc(id)}" data-removed="${esc(`removed|${it.key}|${it.oldFile}`)}">
         <span class="m3-check-slot"></span>
         <button type="button" class="m3-row-main" aria-pressed="false">
             <span class="${needed ? 'm3-g m3-g--bad' : GLYPH.removed[1]}" aria-hidden="true">${GLYPH.removed[0]}</span>
             <span class="m3-icon">${esc(it.name.charAt(0).toUpperCase())}</span>
-            <span class="m3-name">${esc(it.name)}</span>
-            ${note}
-            <span class="m3-ver">${esc(it.from)}</span>
+            ${rowLabel(it.name, note, when)}
+            <span class="m3-ver" title="${esc(it.from)}">${esc(it.from)}</span>
         </button>
         ${restoring ? '' : '<span class="m3-acts"><button type="button" class="m3-act" data-act="undo-removed">Undo</button></span>'}
     </div>`;
@@ -692,12 +791,13 @@ async function runRemove(m: resolve.Mod) {
 
 function rowHTML({m, as}: Row): string {
     const st = as ?? glyphOf(m);
-    const [g, gCls] = GLYPH[st];
+    const [g, gCls] = GLYPH[needsAttention(m) && ['update', 'done'].includes(st) ? 'need' : st];
     const inst = state.install.get(m.id);
     const showTo = !!m.target && ['update', 'need', 'done', 'downloading', 'queued', 'failed'].includes(st);
     const cur = m.version || m.fileName;
     const [v1, v2] = showTo ? versionDiff(cur, m.target!.version) : [cur, ''];
     let note = '';
+    let when = '';
     if (st === 'need') {
         note = m.status === 'error' ? `<span class="m3-note m3-note--bad">${esc(shortError(m.reason, m.source))}</span>` : '';
     } else if (st === 'failed') {
@@ -705,18 +805,17 @@ function rowHTML({m, as}: Row): string {
         note = `<span class="m3-note m3-note--bad">${esc(shortError(err, m.source))}</span>`;
     } else if (st === 'done') {
         const warning = state.mode === 'report' ? state.report?.installed?.find(f => f.id === m.id)?.warning : '';
-        const when = updatedAt(updatedTime(m));
-        if (warning) note = `<span class="m3-note m3-note--bad">${esc(warning)}</span>`;
-        else if (when && state.sort.updated === 'date') note = `<span class="m3-note">${esc(when)}</span>`;
+        if (warning) note = `<span class="m3-note m3-note--bad">${esc(warning.split('\n', 1)[0])}</span>`;
+        else if (state.sort.updated === 'date') when = updatedAt(updatedTime(m));
     } else if (st === 'queued') {
         note = '<span class="m3-note">queued</span>';
     } else if (st === 'downloading') {
         note = '<span class="m3-note is-busy">updating…</span>';
     }
     const section = st === 'update' ? 'updates' : st === 'need' ? 'need you' : '';
-    const problem = ['queued', 'downloading', 'failed'].includes(st) ? null : problemNote(m);
-    if (problem?.text && (problem.severe ? !note.includes('m3-note--bad') : !note)) note = `<span class="m3-note${problem.severe ? ' m3-note--bad' : ''}">${esc(problem.text)}</span>`;
-    if (!note && section && state.sort[section] === 'date' && m.target?.date) note = `<span class="m3-note">${esc(releaseDate(m.target.date))}</span>`;
+    const problem = !note && !m.skipped && st !== 'failed' ? problemNote(m) : '';
+    if (problem) note = `<span class="m3-note m3-note--bad">${esc(problem)}</span>`;
+    if (!note && section && state.sort[section] === 'date' && m.target?.date) when = releaseDate(m.target.date);
     const busy = state.mode === 'checking' || state.mode === 'installing';
     const undoRow = st === 'done' && state.mode !== 'installing' && canPickUndo(m);
     const canCheck = st === 'update' || undoRow || ['done', 'downloading', 'queued', 'failed'].includes(st) && state.mode === 'installing';
@@ -742,13 +841,12 @@ function rowHTML({m, as}: Row): string {
     }
     const cls = ['m3-row', selected ? 'is-sel' : '', st === 'queued' ? 'is-dim' : '', actions ? 'has-acts' : '', enter ? 'is-new' : ''].filter(Boolean).join(' ');
     return `<div class="${cls}"${enter ? ` style="${enter}"` : ''} data-id="${esc(m.id)}">
-        <span class="m3-check-slot">${canCheck ? `<input type="checkbox" class="m3-check" aria-label="Include in update" ${checked ? 'checked' : ''} ${busy ? 'disabled' : ''}>` : ''}</span>
+        <span class="m3-check-slot">${canCheck ? `<input type="checkbox" class="m3-check" aria-label="${undoRow ? 'Include in undo' : 'Include in update'}" ${checked ? 'checked' : ''} ${busy ? 'disabled' : ''}>` : ''}</span>
         <button type="button" class="m3-row-main" aria-pressed="${selected}">
             <span class="${gCls}" aria-hidden="true">${g}</span>
             ${iconHTML(m)}
-            <span class="m3-name">${esc(m.name)}</span>
-            ${note}
-            <span class="m3-ver">${esc(v1)}<b>${esc(v2)}</b></span>
+            ${rowLabel(m.name, note, when)}
+            <span class="m3-ver" title="${esc(v1 + v2)}">${esc(v1)}<b>${esc(v2)}</b></span>
         </button>
         ${actions ? `<span class="m3-acts">${actions}</span>` : ''}
     </div>`;
@@ -757,7 +855,6 @@ function rowHTML({m, as}: Row): string {
 function renderChanges() {
     const list = $('list');
     const mods = allMods();
-    const count = (k: Kind) => k === 'rm' ? removedItems().length : mods.filter(m => kindOf(m) === k).length;
     let sections: [string, Row[]][] = [];
     let tail = '';
 
@@ -786,15 +883,16 @@ function renderChanges() {
         const doneIds = new Set(done.map(m => m.id));
         const failedIds = new Set(failed.map(m => m.id));
         const rest = mods.filter(m => !doneIds.has(m.id) && !failedIds.has(m.id));
-        const need = rest.filter(m => kindOf(m) === 'need');
-        const left = rest.filter(m => kindOf(m) === 'up');
+        const need = mods.filter(m => needsAttention(m) && !failedIds.has(m.id) && !live.has(m.id));
+        const needIds = new Set(need.map(m => m.id));
+        const left = rest.filter(m => kindOf(m) === 'up' && !needIds.has(m.id));
         const skipped = rest.filter(m => kindOf(m) === 'sk');
         const nf = rest.filter(m => kindOf(m) === 'nf');
         sections = [
-            ['need you', need.map(m => ({m}))],
+            ['need you', need.map(m => ({m, as: doneIds.has(m.id) ? 'done' : undefined}))],
             ['updates', left.map(m => ({m, as: live.get(m.id)?.state}))],
             ['failed', mods.filter(m => failedIds.has(m.id)).map(m => ({m, as: 'failed'}))],
-            ['updated', mods.filter(m => doneIds.has(m.id) || (!failedIds.has(m.id) && kindOf(m) === 'upd')).map(m => ({m, as: 'done'}))],
+            ['updated', mods.filter(m => !needIds.has(m.id) && (doneIds.has(m.id) || (!failedIds.has(m.id) && kindOf(m) === 'upd'))).map(m => ({m, as: 'done'}))],
             ['not found', nf.map(m => ({m}))],
             ['skipped', skipped.map(m => ({m, as: 'skipped'}))],
         ];
@@ -809,7 +907,9 @@ function renderChanges() {
             ['sk', '–', '', 'skipped'],
             ['cur', '=', '', 'current'],
         ];
-        sections = defs.filter(([k]) => state.kindsOn[k] || q).map(([k, , , l]) => [l, k === 'rm' ? [] : mods.filter(m => kindOf(m) === k).map(m => ({m}))]);
+        const sectionFor = (m: resolve.Mod) => inAttentionSection(m) ? 'need' : kindOf(m);
+        const count = (k: Kind) => k === 'rm' ? removedItems().length : mods.filter(m => sectionFor(m) === k).length;
+        sections = defs.filter(([k]) => state.kindsOn[k] || q).map(([k, , , l]) => [l, k === 'rm' ? [] : mods.filter(m => sectionFor(m) === k).map(m => ({m}))]);
         const labels: Record<Kind, [string, string]> = {up: ['update', 'updates'], upd: ['updated', 'updated'], need: ['need you', 'need you'], nf: ['not found', 'not found'], rm: ['removed', 'removed'], sk: ['skipped', 'skipped'], cur: ['current', 'current']};
         const hidden = defs.map(([k]) => k).filter(k => !state.kindsOn[k] && count(k) > 0).map(k => `${count(k)} ${plural(count(k), ...labels[k])}`);
         tail = !q && hidden.length ? `${hidden.join(', ')} hidden` : '';
@@ -844,7 +944,7 @@ function renderChanges() {
 }
 
 function visibleUpdates(): resolve.Mod[] {
-    return allMods().filter(m => kindOf(m) === 'up' && matchesQuery(m));
+    return allMods().filter(m => kindOf(m) === 'up' && !inAttentionSection(m) && matchesQuery(m));
 }
 
 function canPickUndo(m: resolve.Mod): boolean {
@@ -857,6 +957,10 @@ function isUpdatedRow(m: resolve.Mod): boolean {
 
 function undoCandidates(): resolve.Mod[] {
     return allMods().filter(m => isUpdatedRow(m) && canPickUndo(m));
+}
+
+function visibleUndos(): resolve.Mod[] {
+    return undoCandidates().filter(m => !inAttentionSection(m) && matchesQuery(m));
 }
 
 function pickedUndos(): resolve.Mod[] {
@@ -872,7 +976,7 @@ function syncSelectAll() {
     };
     const ups = visibleUpdates();
     sync('select-all', ups.length, ups.filter(m => !state.unchecked.has(m.id)).length);
-    const undos = undoCandidates().filter(matchesQuery);
+    const undos = visibleUndos();
     sync('select-all-updated', undos.length, undos.filter(m => state.undoPicked.has(m.id)).length);
 }
 
@@ -1043,7 +1147,7 @@ function techHTML(d: resolve.ModDebug): string {
 
 function inspectorHTML(): string {
     const mods = allMods();
-    const count = (k: Kind) => k === 'rm' ? removedItems().length : mods.filter(m => kindOf(m) === k).length;
+    const count = (k: Kind) => k === 'rm' ? removedItems().length : mods.filter(m => k === 'need' ? needsAttention(m) : kindOf(m) === k).length;
     const sel = state.selId ? state.mods.get(state.selId) : undefined;
     const idle = state.mode === 'ready' || state.mode === 'report';
 
@@ -1179,6 +1283,7 @@ function inspectorHTML(): string {
                 ...serverLines(r.server),
             ])}
             ${r.server?.error ? `<p class="m3-reason m3-bad">${esc(r.server.error)}</p>` : ''}
+            ${compatibilityReview()}
             ${r.server?.remote && r.server.results?.some(x => x.ok) ? '<p class="m3-reason">Restart the server to load the updated mods.</p>' : ''}
             ${n || f ? `<ul class="m3-steps">${[
                 ...(r.failed ?? []).map(x => `<li><span class="g m3-bad">✕</span><span class="t">${esc(x.name)}</span><span class="n m3-bad">failed</span></li>`),
@@ -1221,6 +1326,7 @@ function inspectorHTML(): string {
             <button type="button" class="m3-btn m3-btn--sm" id="keybox-save">Save and check again</button>
         </div>` : ''}
         ${(state.pack?.warnings ?? []).map(w => `<p class="m3-reason m3-bad">${esc(w)}</p>`).join('')}
+        ${compatibilityReview()}
         ${state.stageSeen.size ? stepsHTML(true) : ''}
     </div>`;
 }
@@ -1294,7 +1400,7 @@ function renderFoot() {
             const f = r.failed?.length ?? 0;
             status.innerHTML = state.error
                 ? `<span class="m3-bad">${esc(state.error)}</span>`
-                : `<span>finished, <b>${r.installed?.length ?? 0} updated</b>${f ? `, ${f} failed` : ''}</span>`;
+                : state.checkingCompat ? '<span>checking mod compatibility…</span>' : `<span>finished, <b>${r.installed?.length ?? 0} updated</b>${f ? `, ${f} failed` : ''}</span>`;
             first.textContent = 'Check';
             first.disabled = false;
             const n = selectedUpdates().length;
@@ -1307,7 +1413,7 @@ function renderFoot() {
             const n = selectedUpdates().length;
             status.innerHTML = state.error
                 ? `<span class="m3-bad">${esc(state.error)}</span>`
-                : state.notice
+                : state.checkingCompat ? '<span>checking mod compatibility…</span>' : state.notice
                     ? `<span>${esc(state.notice)}</span>`
                     : `<span>checked ${ago(state.checkedAt)}, <b>${state.pack?.mods.length ?? 0}</b> mods read</span>`;
             first.textContent = 'Check';
@@ -1403,6 +1509,7 @@ async function runCheck() {
     const previousMods = state.mods;
     const previousSteps = {stageSeen: state.stageSeen, counts: state.counts, matched: state.matched};
     compatSeq++;
+    state.checkingCompat = false;
     if (previous?.root !== state.root) {
         state.crash = null;
         state.log = null;
@@ -1845,7 +1952,7 @@ $('list').addEventListener('click', e => {
         return;
     }
     if (el.id === 'select-all-updated') {
-        const mods = undoCandidates().filter(matchesQuery);
+        const mods = visibleUndos();
         const all = mods.every(m => state.undoPicked.has(m.id));
         for (const m of mods) all ? state.undoPicked.delete(m.id) : state.undoPicked.add(m.id);
         renderChanges();
@@ -1862,7 +1969,7 @@ $('list').addEventListener('click', e => {
     if (!m) return;
     if (el.classList.contains('m3-check')) {
         const on = (el as HTMLInputElement).checked;
-        if (kindOf(m) === 'up') on ? state.unchecked.delete(m.id) : state.unchecked.add(m.id);
+        if (kindOf(m) === 'up' && !isUpdatedRow(m)) on ? state.unchecked.delete(m.id) : state.unchecked.add(m.id);
         else on ? state.undoPicked.add(m.id) : state.undoPicked.delete(m.id);
         syncSelectAll();
         renderFoot();

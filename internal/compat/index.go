@@ -14,12 +14,15 @@ import (
 	"time"
 )
 
-const indexVersion = 6
+const indexVersion = 9
 
 type Class struct {
 	Super   string
 	Ifaces  []string
 	Members []string
+	Flags   []uint16
+	Access  uint16
+	Calls   []call
 }
 
 type DepDecl struct {
@@ -30,17 +33,27 @@ type DepDecl struct {
 }
 
 type Index struct {
-	Version  int
-	Classes  map[string]*Class
-	Refs     []ref
-	Uses     []string
-	ModIDs   []string
-	Mods     []string
-	Deps     map[string][]string
-	Versions map[string]string
-	Jvmdg    []string
-	Decls    []DepDecl
-	Fixes    []Fix
+	Version      int
+	Classes      map[string]*Class
+	Refs         []ref
+	Uses         []string
+	ModIDs       []string
+	Mods         []string
+	GameRanges   []string
+	Deps         map[string][]string
+	Versions     map[string]string
+	Jvmdg        []string
+	Decls        []DepDecl
+	Fixes        []Fix
+	AccessRules  []accessRule
+	Mixins       []mixin
+	Transformed  []string
+	Guarded      []call
+	Unreadable   []string
+	InvalidFixes bool
+	Entries      []entryPoint
+	MaxMajor     int
+	MaxClass     string
 }
 
 type Fix struct {
@@ -101,27 +114,56 @@ func build(path string) (*Index, error) {
 	defer z.Close()
 	x := &Index{Version: indexVersion, Classes: map[string]*Class{}, Deps: map[string][]string{}, Versions: map[string]string{}}
 	var parsed []*class
+	x.AccessRules = readAccessRules(z.File)
+	var mappings map[string]map[string]string
 	for _, f := range z.File {
 		switch {
 		case strings.HasSuffix(f.Name, ".class") && !strings.HasPrefix(f.Name, "META-INF/versions/"):
 			data, err := read(f)
 			if err != nil {
+				x.Unreadable = append(x.Unreadable, f.Name)
 				continue
 			}
 			c, err := parseClass(data)
 			if err != nil {
+				x.Unreadable = append(x.Unreadable, f.Name)
 				continue
 			}
-			x.Classes[c.Name] = &Class{Super: c.Super, Ifaces: c.Ifaces, Members: c.Members}
+			info := c.Class
+			x.Classes[c.Name] = &info
+			if c.Major > x.MaxMajor && c.Name != "module-info" && !strings.HasPrefix(f.Name, "META-INF/") {
+				x.MaxMajor, x.MaxClass = c.Major, c.Name
+			}
+			if c.Mod != "" || slices.ContainsFunc(c.Ifaces, loadingPlugin) {
+				x.Entries = append(x.Entries, entryPoint{c.Name, c.Major, c.ClientOnly, c.ServerOnly, c.ClientCalls})
+			}
+			x.Transformed = append(x.Transformed, c.Transforms...)
+			x.Guarded = append(x.Guarded, c.Guarded...)
+			if len(c.Targets) > 0 && len(c.Mixins) > 0 {
+				x.Mixins = append(x.Mixins, mixin{Name: c.Name, Targets: c.Targets, Selectors: c.Mixins})
+			}
 			parsed = append(parsed, c)
-		case f.Name == fixesFile:
+		case strings.HasSuffix(f.Name, "refmap.json"):
 			if data, err := read(f); err == nil {
-				var root struct {
-					Fixes []Fix `json:"fixes"`
+				var refmap struct{ Mappings map[string]map[string]string }
+				if json.Unmarshal(data, &refmap) == nil {
+					if mappings == nil {
+						mappings = map[string]map[string]string{}
+					}
+					for name, values := range refmap.Mappings {
+						mappings[name] = values
+					}
 				}
-				if json.Unmarshal(data, &root) == nil {
-					x.Fixes = append(x.Fixes, root.Fixes...)
-				}
+			}
+		case f.Name == fixesFile:
+			data, err := read(f)
+			var root struct {
+				Fixes []Fix `json:"fixes"`
+			}
+			if err != nil || json.Unmarshal(data, &root) != nil || root.Fixes == nil {
+				x.InvalidFixes = true
+			} else {
+				x.Fixes = append(x.Fixes, root.Fixes...)
 			}
 		case f.Name == "version.properties":
 			if data, err := read(f); err == nil {
@@ -140,6 +182,9 @@ func build(path string) (*Index, error) {
 			}
 		}
 	}
+	for _, m := range x.Mixins {
+		m.remap(mappings[m.Name])
+	}
 	refs := map[ref]bool{}
 	uses := map[string]bool{}
 	jvmdg := map[string]bool{}
@@ -147,12 +192,15 @@ func build(path string) (*Index, error) {
 		x.ModIDs = append(x.ModIDs, c.ModIDs...)
 		if c.Mod != "" {
 			x.Mods = append(x.Mods, c.Mod)
+			if c.GameRange != "" && !slices.Contains(x.GameRanges, c.GameRange) {
+				x.GameRanges = append(x.GameRanges, c.GameRange)
+			}
 		}
 		for id, v := range c.Versions {
 			x.Versions[id] = v
 		}
 		if c.Mod != "" && len(c.Deps) > 0 {
-			id := strings.ToLower(c.Mod)
+			id := c.Mod
 			x.Deps[id] = append(x.Deps[id], c.Deps...)
 		}
 		for _, name := range c.Classes {
@@ -234,31 +282,38 @@ func PruneCache(cacheDir string, unused time.Duration) {
 	}
 }
 
-func classRefs(path string, skip map[string]bool) (map[string]bool, error) {
+func coveredRefs(path string, repairs map[string]map[string]bool) map[string]bool {
 	z, err := zip.OpenReader(path)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	defer z.Close()
 	out := map[string]bool{}
+	record := func(key string, covered bool) {
+		if previous, ok := out[key]; !ok || previous {
+			out[key] = covered
+		}
+	}
 	for _, f := range z.File {
 		if !strings.HasSuffix(f.Name, ".class") || strings.HasPrefix(f.Name, "META-INF/versions/") {
 			continue
 		}
 		data, err := read(f)
 		if err != nil {
-			continue
+			return nil
 		}
 		c, err := parseClass(data)
-		if err != nil || skip[c.Name] {
-			continue
+		if err != nil {
+			return nil
 		}
+		fixed := repairs[c.Name]
 		for _, r := range c.Refs {
-			out[r.Owner+"."+r.Name] = true
+			name := r.Owner + "." + r.Name
+			record(name+" "+r.Desc, fixed[name] || fixed[name+" "+r.Desc])
 		}
 		for _, name := range c.Classes {
-			out[name] = true
+			record(name, fixed[name])
 		}
 	}
-	return out, nil
+	return out
 }

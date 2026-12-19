@@ -181,14 +181,13 @@ func (l *Platform) foreign(c *class) bool {
 	return false
 }
 
-func (l *Platform) reachable(jarPath string, candidates map[ref]bool) ([]string, error) {
+func (l *Platform) reachable(jarPath string, candidates map[ref]bool) ([]ref, error) {
 	z, err := zip.OpenReader(jarPath)
 	if err != nil {
 		return nil, err
 	}
 	defer z.Close()
-	seen := map[string]bool{}
-	var out []string
+	var out []ref
 	for _, f := range z.File {
 		if !strings.HasSuffix(f.Name, ".class") || strings.HasPrefix(f.Name, "META-INF/versions/") {
 			continue
@@ -202,13 +201,12 @@ func (l *Platform) reachable(jarPath string, candidates map[ref]bool) ([]string,
 			continue
 		}
 		for _, r := range c.Refs {
-			if d := describe(r); candidates[r] && !seen[d] {
-				seen[d] = true
-				out = append(out, d)
+			if candidates[r] {
+				delete(candidates, r)
+				out = append(out, r)
 			}
 		}
 	}
-	slices.Sort(out)
 	return out, nil
 }
 
@@ -232,10 +230,10 @@ func (p *pack) platformProblems(env Env, add func(Problem)) {
 		if len(candidates) == 0 || j.Path == "" {
 			continue
 		}
-		details, err := lib.reachable(j.Path, candidates)
-		if err != nil || len(details) == 0 {
+		refs, err := lib.reachable(j.Path, candidates)
+		if err != nil || len(refs) == 0 {
 			continue
 		}
-		add(Problem{Jar: j.Name, Kind: KindAPI, Cause: lib.Name, Details: details})
+		add(apiProblem(j.Name, lib.Name, refs))
 	}
 }
